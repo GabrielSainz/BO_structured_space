@@ -29,6 +29,13 @@ before. Their `#SBATCH` directives and working-directory assumptions are
 unchanged. Older benchmark-specific batch and compiler scripts remain beside
 their protocols in `src/hdbo_benchmark/experiments/`.
 
+On Hendrix, use the login gateway for file transfers, environment setup,
+compilation and brief functionality checks. Submit CPU and GPU benchmark
+runs, including one-iteration smoke tests, through Slurm. Request resources
+that fit the workload, limit array concurrency and follow administrator
+guidance when reporting cluster problems. See the
+[DIKU Slurm guide](https://diku-dk.github.io/wiki/slurm-cluster).
+
 `scripts/slurm/hendrix_afgg.sh` runs sequential AFGG with SeqFlow on one GPU
 per task. The [AFGG protocol](../docs/AFGG_SEQFLOW.md) gives separate smoke and
 five-task array commands.
