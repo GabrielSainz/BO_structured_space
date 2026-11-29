@@ -70,14 +70,14 @@ $env:MKL_NUM_THREADS = '2'
 conda run --no-capture-output -n hdbo_benchmark python -u run.py --solver-name afgg_seqflow --function-name albuterol_similarity --seed 1 --max-iter 1 --no-strict-on-hash --wandb-mode disabled --sufix local-smoke
 ```
 
-On Hendrix, make the reference sources and checkpoint visible to the compute
-nodes. Use the CUDA-enabled `hdbo_benchmark` environment and submit from the
-repository root with the paths exported. The local Hendrix runbook covers SSH,
-Conda and Slurm status. The [DIKU Slurm guide](https://diku-dk.github.io/wiki/slurm-cluster)
-lists available GPU types and cluster limits.
-The existing CPU smoke environment was set up with CPU-only Torch. Use
-`HDBO_CONDA_ENV` to select a separate environment with a CUDA build of Torch
-if that CPU setup is still in use.
+On Hendrix, use the gateway to prepare the environment and submit the job.
+Run even the one-iteration benchmark on a compute node through Slurm. Store
+the reference sources and checkpoint where compute nodes can read them, then
+export `AFGG_ROOT`, `NFBO_ROOT`, and `HDBO_CONDA_ENV` in the submission shell.
+Select a CUDA-enabled Conda environment for `HDBO_CONDA_ENV`. Submit from the
+repository root. Direct cluster problems to the administrators and follow their
+guidance. See the [DIKU Slurm guide](https://diku-dk.github.io/wiki/slurm-cluster)
+for support, gateway use and available GPU resources.
 
 ```bash
 mkdir -p slurm_logs
@@ -88,10 +88,12 @@ Check `sacct` for `COMPLETED` with exit code `0:0`. Check
 `results/afgg_seqflow/preflight/hendrix-JOB_ID/` for status `completed`, one BO
 iteration, and 11 aligned objective observations. Export its metrics with
 `--planned-bo-steps 1`. After validating the smoke run, submit the separate
-25-run grid when authorized. The array limits concurrency to five GPUs.
+25-run grid when authorized. This example runs at most two tasks at once with
+one GPU per task. Check the smoke job's elapsed time and resource use when
+setting the array wall time and concurrency limit.
 
 ```bash
-sbatch --array=0-24%5 --time=12:00:00 scripts/slurm/hendrix_afgg.sh grid
+sbatch --array=0-24%2 --time=12:00:00 scripts/slurm/hendrix_afgg.sh grid
 ```
 
 ## Export evaluation metrics
