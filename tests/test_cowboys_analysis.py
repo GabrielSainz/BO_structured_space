@@ -96,6 +96,33 @@ class AnalysisTests(unittest.TestCase):
             self.assertEqual(run["inventory"]["chemistry_scope"], "BO_selected_only")
             self.assertFalse(a["incumbent_verified"])
 
+    def test_explicit_smiles_fields_and_empty_decodes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path, predictions = self.fixture(root)
+            iterations = root / "cowboys_test_task_1_iteration_results.json"
+            records = json.loads(iterations.read_text())
+            prediction_doc = json.loads(predictions.read_text())
+            smiles = "CSC(Cl)(Cl)[Se]"
+            structure = "[C][S][C][Branch1][C][Se][Branch1][C][Cl][Cl]"
+            records["iterations"][0]["selected_smiles"] = [smiles]
+            prediction_doc["predictions"][0]["canonical_smiles"] = smiles
+            records["iterations"][1].update(selected_smiles=[None], selected_valid_mask=[False])
+            prediction_doc["predictions"][1]["canonical_smiles"] = None
+            iterations.write_text(json.dumps(records))
+            predictions.write_text(json.dumps(prediction_doc))
+            np.savez(root / "cowboys_test_task_1_history.npz", y=[.3, .5, .5, .8],
+                     structures=["C", structure, "", "c1ccccc1"])
+
+            run = load_run(path, 3)
+
+            self.assertEqual(run["errors"], [])
+            self.assertEqual(run["rows"][0]["canonical_smiles"], smiles)
+            self.assertTrue(run["rows"][0]["prediction_matched"])
+            self.assertFalse(run["rows"][1]["prediction_matched"])
+            self.assertEqual(run["rows"][1]["raw_y"], .5)
+            self.assertTrue(np.isnan(run["rows"][1]["y"]))
+
     def test_wrong_identity_boundary_duplicates_and_incumbent(self):
         for field, value in [("canonical_smiles", "CCCC"), ("n_training_observations", 99),
                              ("captured", "after_evaluation"), ("incumbent_for_acquisition", .01)]:

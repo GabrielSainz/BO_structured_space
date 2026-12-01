@@ -6,6 +6,7 @@ import textwrap
 import numpy as np
 import pandas as pd
 
+from .cowboys_artifacts import MOLECULAR_SOLVERS
 from .metric_io import io_path
 
 
@@ -181,13 +182,33 @@ not recorded in these artifacts.
 """
 
 
-def create_explainer(data, runs, output, tasks, titles):
+AFGG_SELECTION_EXPLANATION = """## What happens in one BO iteration?
+
+1. Fit the Tanimoto GP to molecules with recorded oracle scores.
+2. Roll out ten SeqFlow trajectories. Pointwise LogEI supplies the weights
+   for the intermediate SNIS draws that guide the trajectories.
+3. Decode the final pool and filter duplicate and already-scored SMILES.
+   If the filter leaves no candidate, use the raw final pool.
+4. Rank the candidates by LogEI and evaluate the selected molecule.
+
+## What does “new to sampling” mean?
+
+The saved generator counts cover distinct valid molecules in the final
+guided pool. A molecule is new to sampling if it was absent from every
+earlier final pool. The novel-pool metric compares chemical identities
+against evaluated history. The saved candidate scores come from the GP.
+Only selected molecules contribute new oracle scores to the run.
+"""
+
+
+def create_explainer(data, runs, output, tasks, titles, *, solver="cowboys"):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from .cowboys_analysis import markdown_table
 
     output = Path(output)
+    is_afgg = solver == "afgg_seqflow"
     directory = output / "figures" / "explainer"
     io_path(directory).mkdir(parents=True, exist_ok=True)
     evaluations = evaluated_scores(data, runs)
@@ -317,7 +338,10 @@ def create_explainer(data, runs, output, tasks, titles):
     score_overview["Most populated score bin"] = [
         f"{r.mode_bin_low:.3g}-{r.mode_bin_high:.3g} ({r.mode_bin_percent:.1f}% of outcomes)"
         for r in distributions.itertuples()]
-    parts = ["# COWBOYS: the results in plain language", SELECTION_EXPLANATION,
+    coverage = ("The snapshot contains the available AFGG seeds. Missing task and seed pairs appear in the run inventory."
+                if is_afgg else "This collection mixes 10,000 and 50,000 sampling caps and includes partial runs.")
+    parts = [f"# {MOLECULAR_SOLVERS[solver]} results in plain language",
+             AFGG_SELECTION_EXPLANATION if is_afgg else SELECTION_EXPLANATION,
              "## Three figures to start with",
              "1. [All evaluated scores](figures/explainer/01_all_evaluated_scores_histogram.png): bars show where actual oracle scores accumulate. "
              "Both initial and BO evaluations are included; every observation is counted once, without deduplication. Empty score bins are genuine zeros; missing scores are excluded.",
@@ -351,7 +375,7 @@ def create_explainer(data, runs, output, tasks, titles):
              "A most-populated bin depends on bin width; it is a descriptive score interval, not a chemical cluster. Multiple score peaks can reflect different seeds, "
              "so a pooled histogram alone does not show whether an individual run visits all of those score ranges.",
              "## Interpretation limits",
-             "This collection mixes 10,000 and 50,000 sampling caps and includes partial runs. Distinct seed runs are the replicates. "
+             coverage + " Distinct seed runs are the replicates. "
              "GP errors concern adaptively selected molecules and remain selection-biased. A growing evaluated history can itself reduce nearest-neighbor distances. "
              "No objective scores exist for unselected candidates in these diagnostics; their quality cannot be inferred. "
              "The 13 detailed figures remain in [the full report](report.md). All new views use existing artifacts only."]
@@ -359,4 +383,5 @@ def create_explainer(data, runs, output, tasks, titles):
     return {"figures": manifest, "n_valid_evaluations": int(evaluations.y.notna().sum()),
             "n_initial_evaluations": int(((evaluations.phase == "initial") & evaluations.y.notna()).sum()),
             "histogram_bins_per_task": 25, "summary": "insights.md",
-            "sampling_count_semantics": "Unique molecular identities from accepted pCN moves only; rejected decodings are not counted"}
+            "sampling_count_semantics": ("Unique molecular identities in the final AFGG guided pool" if is_afgg else
+                                         "Unique molecular identities from accepted pCN moves only; rejected decodings are not counted")}

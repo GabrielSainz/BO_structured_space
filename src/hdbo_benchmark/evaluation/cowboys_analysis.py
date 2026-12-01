@@ -16,9 +16,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from scipy.special import ndtr
+from rdkit import Chem, rdBase
 from rdkit.Chem.Scaffolds import MurckoScaffold
 
-from .cowboys_artifacts import load_cowboys
+from .cowboys_artifacts import MOLECULAR_SOLVERS, load_molecular_checkpoint
 from .metric_io import clean, digest_file, io_path, read_json, write_json
 from .molecular_metrics import FINGERPRINT, molecule_info, fingerprint, distance
 
@@ -49,11 +50,16 @@ def close(a, b):
 
 
 @lru_cache(maxsize=30000)
-def chemistry(structure):
-    info = molecule_info(structure)
-    mol = info["mol"]
+def chemistry(structure, smiles_input=False):
+    if smiles_input:
+        with rdBase.BlockLogs():
+            mol = Chem.MolFromSmiles(structure) if structure else None
+        key = Chem.MolToSmiles(mol, canonical=True, isomericSmiles=True) if mol is not None else None
+    else:
+        info = molecule_info(structure)
+        mol, key = info["mol"], info["canonical_smiles"]
     scaffold = MurckoScaffold.MurckoScaffoldSmiles(mol=mol) if mol is not None else None
-    return info["canonical_smiles"], fingerprint(mol) if mol is not None else None, scaffold or None
+    return key, fingerprint(mol) if mol is not None else None, scaffold or None
 
 
 def companion(path, status, key, suffix):
@@ -61,9 +67,9 @@ def companion(path, status, key, suffix):
     return str(expected)
 
 
-def load_run(path, planned_steps):
+def load_run(path, planned_steps, *, solver="cowboys"):
     """Validate one unambiguous batch-one attempt before deriving any metrics."""
-    raw = load_cowboys(path)
+    raw = load_molecular_checkpoint(path, solver=solver)
     status, doc = raw["status"], raw["iterations"] or {}
     task, seed = status["function_name"], status["seed"]
     warnings = list(raw["warnings"])
@@ -140,7 +146,7 @@ def load_run(path, planned_steps):
     for r in records:
         t = r["iteration"]
         smiles = r["selected_smiles"][0]
-        canonical, fp, scaf = chemistry(smiles)
+        canonical, fp, scaf = chemistry(smiles, smiles_input=True)
         valid = r["selected_valid_mask"][0] is True and canonical is not None
         recorded_y = number(r["selected_objective_values"][0])
         y = recorded_y if valid else np.nan
@@ -151,10 +157,14 @@ def load_run(path, planned_steps):
             reasons.append("Missing/nonfinite objective")
         if structures is not None:
             hk, _, _ = chemistry(structures[initial + t - 1])
-            if hk != canonical:
+            # The writer records canonical SMILES. Compare that exact identity
+            # first because RDKit can change aromatic notation on a second parse.
+            if hk != smiles and hk != canonical:
                 errors.append(f"NPZ/selected identity mismatch at step {t}")
                 y = np.nan
                 reasons.append("History identity mismatch")
+            else:
+                canonical = hk
         if scores is not None and not (close(recorded_y, number(scores[initial + t - 1])) or
                                        not np.isfinite(recorded_y) and not np.isfinite(number(scores[initial + t - 1]))):
             errors.append(f"NPZ/selected objective mismatch at step {t}")
@@ -163,14 +173,19 @@ def load_run(path, planned_steps):
         candidates = indexed[t]
         p = candidates[0] if len(candidates) == 1 else None
         if p is not None:
-            pk = chemistry(p.get("canonical_smiles"))[0]
+            saved_identity = p.get("canonical_smiles")
+            pk = chemistry(saved_identity, smiles_input=True)[0]
             boundary = p.get("captured") == "after_candidate_selection_before_oracle_evaluation"
             if "captured" not in p:
                 boundary = conventions.get("timing") == "after selection, before oracle evaluation and history update"
-            if (pk != canonical or canonical is None or not boundary or
+            if ((saved_identity != smiles and pk != canonical) or not boundary or
                     p.get("n_training_observations") != initial + t - 1 or
                     p.get("observation_index", initial + t - 1) != initial + t - 1):
                 errors.append(f"Prediction identity/pre-evaluation boundary mismatch at step {t}")
+                p = None
+            elif not valid:
+                # An invalid decode can have a recorded score and a GP row.
+                # There is no molecular identity to join for selected-point metrics.
                 p = None
         if len(candidates) > 1:
             errors.append(f"Ambiguous duplicate prediction step {t}; excluded")
@@ -299,8 +314,10 @@ def add_chemistry(run, threshold):
                 centers.append(fp)
     for obs in run["initial"]:
         observe(*obs)
+    initial_circles = len(centers)
     for row in run["rows"]:
-        key, fp, scaffold = chemistry(row["canonical_smiles"])
+        key = row["canonical_smiles"]
+        _, fp, scaffold = chemistry(key, smiles_input=True)
         observe(key, row["y"], fp, scaffold)
         top = sorted(unique, key=lambda k: (-unique[k][0], k))[:10]
         row.update(top10_pairwise_distance=np.mean([distance(unique[a][1], unique[b][1])
@@ -308,6 +325,7 @@ def add_chemistry(run, threshold):
                    top10_k=len(top), top10_scaffolds=len({unique[k][2] for k in top if unique[k][2]}),
                    top10_no_scaffold=sum(unique[k][2] is None for k in top),
                    quality_hits=hit_count, quality_unique_hits=len(hit_ids), circles=len(centers),
+                   initial_circles=initial_circles,
                    tau=threshold["tau"], epsilon=threshold["epsilon"])
         ok = np.isfinite(row["gain"]) and np.isfinite(threshold["epsilon"])
         row["epsilon_success"] = float(row["gain"] > threshold["epsilon"]) if ok else np.nan
@@ -490,7 +508,7 @@ CORE = [
 ]
 
 
-def make_plots(frame, inventory, bins, summary, output, tasks, planned_steps, include_optional):
+def make_plots(frame, inventory, bins, summary, output, tasks, planned_steps, include_optional, *, solver="cowboys"):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -503,8 +521,16 @@ def make_plots(frame, inventory, bins, summary, output, tasks, planned_steps, in
         for ax, task in zip(axes.flat, tasks):
             inv = inventory[(inventory.task == task) & (inventory.supported == True)]
             partial = inv[inv.incomplete == True]
-            ax.set_title(TITLES.get(task, task.replace("_", " ").title()) + f"\n{len(inv)} seeds; " +
-                         ("partial: " + ", ".join(f"s{r.seed}:{r.completed_steps}" for r in partial.itertuples()) if len(partial) else "all complete"), fontsize=10)
+            if inv.empty:
+                ax.set_title(TITLES.get(task, task.replace("_", " ").title()), fontsize=10)
+                ax.text(.5, .5, "No runs in snapshot", transform=ax.transAxes, ha="center", color="#666")
+                ax.set_xticks([])
+                ax.set_yticks([])
+                continue
+            intended = inventory.loc[inventory.task == task, "seed"].nunique()
+            coverage = f"{len(inv)}/{intended} seeds" if len(inv) < intended else f"{len(inv)} seeds"
+            ax.set_title(TITLES.get(task, task.replace("_", " ").title()) + f"\n{coverage}; " +
+                         ("partial: " + ", ".join(f"s{r.seed}:{r.completed_steps}" for r in partial.itertuples()) if len(partial) else "available runs complete" if len(inv) < intended else "all complete"), fontsize=10)
         for ax in list(axes.flat)[len(tasks):]:
             ax.set_visible(False)
         fig.suptitle(title + "\n" + subtitle, fontsize=13, y=.985)
@@ -535,6 +561,8 @@ def make_plots(frame, inventory, bins, summary, output, tasks, planned_steps, in
         fig, axes = grid(title, subtitle)
         for ax, task in zip(axes.flat, tasks):
             g = frame[frame.task == task]
+            if g.empty:
+                continue
             for idx, (key, label) in enumerate(series):
                 color = colors[idx]
                 for seed, sg in g.groupby("seed"):
@@ -569,9 +597,16 @@ def make_plots(frame, inventory, bins, summary, output, tasks, planned_steps, in
                     transform=ax.transAxes, fontsize=8, bbox={"facecolor": "white", "alpha": .75, "edgecolor": "none", "pad": 2})
         save(fig, name, optional)
     for spec in CORE:
+        if solver == "afgg_seqflow" and spec[0] == "04_generator_variety":
+            spec = (spec[0], "Search geography: variety in the final guided pool",
+                    [(GENERATOR[0] + "_rolling", "Distinct decodings in the final pool"),
+                     (GENERATOR[1] + "_rolling", "New to earlier final pools")],
+                    "Distinct molecules in the final guided pool", None)
         timeseries(spec)
     fig, axes = grid("GP: online predicted versus observed scores", "Pre-evaluation means; pooled RMSE is descriptive; seed RMSE mean +/- sample SD respects replication")
     for ax, task in zip(axes.flat, tasks):
+        if task not in frame.task.values:
+            continue
         g = frame[(frame.task == task)].dropna(subset=["mu", "y"])
         ss = summary[summary.task == task].gp_rmse
         for lo, hi, label, color in [(1, 100, "Steps 1-100", "#80b1d3"), (101, 200, "Steps 101-200", "#36957b"), (201, np.inf, "Steps 201+", "#d66022")]:
@@ -587,7 +622,10 @@ def make_plots(frame, inventory, bins, summary, output, tasks, planned_steps, in
     save(fig, "08_predicted_vs_observed")
     fig, axes = grid("GP: prediction RMSE by logged chemical novelty", "Per-seed RMSE, then seed mean +/- sample SD; >=5 residuals per seed/bin; N counts all valid residuals")
     for ax, task in zip(axes.flat, tasks):
-        g = bins[(bins.task == task) & (bins.row_type == "task")].set_index("bin").reindex(BIN_LABELS)
+        g = bins[(bins.task == task) & (bins.row_type == "task")]
+        if g.empty:
+            continue
+        g = g.set_index("bin").reindex(BIN_LABELS)
         means, sd = g.rmse_mean.to_numpy(), g.rmse_sd.to_numpy()
         ax.bar(range(4), means, color=colors[0], alpha=.7)
         finite_sd = np.isfinite(sd) & np.isfinite(means)
@@ -686,14 +724,14 @@ def optional_plots(frame, summary, tasks, grid, save, output):
     save(fig, "chemical_space_2d", True)
 
 
-METHODS = """# COWBOYS read-only analysis
+METHODS = """# {method} read-only analysis
 
 This pipeline reads status/iteration/prediction JSON and NPZ (allow_pickle=False).
 It never imports solvers, VAE, GP models, poli or oracles, refits predictions, or
 calls objectives. Source SHA256 hashes are checked again after report generation.
 Output must be outside, and must not contain, the raw-results root.
 
-Discovery is recursive, restricted to solver_name=cowboys; preflight directories
+Discovery is recursive, restricted to solver_name={solver}; preflight directories
 are excluded. Task order is alphabetical. Default intended seeds are 1..5 plus
 any discovered extra seeds; --seed restricts both discovery and intended grid.
 All repeated (solver,task,seed) attempts are inventoried and excluded from seed
@@ -732,8 +770,7 @@ run's own observed end; first-100 means steps <=100. Missing observations break
 known no-improvement streaks. Counts and totals are available-case, not complete
 totals when their denominators are below completed_steps. Last improvement is
 unknown when all decisions are missing. Means/SD are always across seed scalars.
-The configuration_summary.csv separates sampling caps; the overall task figures
-describe a mixed-configuration progress collection, not a controlled comparison.
+{configuration_policy}
 
 Logged NN distances are authoritative: the writer uses radius-3 folded count
 fingerprints and excludes initial molecules from NN references. The first step
@@ -760,20 +797,10 @@ Empty raw Bemis-Murcko scaffolds are excluded; top10_no_scaffold is reported.
 GP residual = observed - mean; predictive std includes observation noise.
 Intervals use z=.67448975/1.28155157/1.96 for 50/80/95%; NLL uses the Gaussian
 predictive density. PI=Phi((mu-b)/predictive_std), strict success=1[y>b], gain=
-max(y-b,0). EI is the saved analytic LATENT Gaussian diagnostic, not the actual
-MC qLogEI acquisition. Ratios of sums use paired nonmissing EI/gain only.
-Unselected candidate scores/outcomes are never inferred from selection_score;
-saved top-10 candidates are not extra oracle evaluations or MCMC effective
-sample size. They are a diagnostic view, not a top-10 restriction on selection.
-The generator counts describe distinct valid molecules from ACCEPTED MCMC
-moves; rejected proposal decodings are not counted. "New" compares against
-accepted decodings in earlier BO iterations within the run, not the evaluated
-history. The full eligible unique pool is saved separately as
-sample_unique_decoded_molecules_not_in_observed_history. Sampling runs at least
-100 attempted pCN steps and continues if no eligible molecule exists, up to the
-recorded cap; 100 is not a unique-candidate count. The GP qLogEI scores the full
-eligible pool and one molecule is oracle-evaluated. Acceptance/proposal counts
-were not recorded, so acceptance rates cannot be inferred.
+max(y-b,0). {ei_policy} Ratios of sums use paired nonmissing EI/gain only.
+Unselected candidate outcomes are unavailable. The saved top-candidate ranking
+records GP acquisition scores and the count of distinct saved candidates.
+{sampling_policy}
 
 insights.md gives a plain-language walkthrough and three additional figures
 under figures/explainer/: all evaluated score counts (including initialization),
@@ -793,6 +820,24 @@ uses pooled-seed fingerprints separately per task (random_state=0); projection
 geometry is not evidence of chemically meaningful neighborhoods.
 """
 
+COWBOYS_SAMPLING_POLICY = """The generator counts distinct molecules from accepted pCN moves. "New"
+compares against accepted decodings in earlier BO iterations within the run.
+The saved eligible-pool count excludes evaluated molecules. Sampling attempts
+at least 100 pCN steps, with further steps up to the recorded cap if no novel
+molecule is available. The GP ranks the full eligible pool with qLogEI and
+the oracle evaluates one molecule per BO step."""
+
+AFGG_SAMPLING_POLICY = """The generator counts distinct molecules in the final guided pool of up to
+ten trajectories. "New" compares against final pools from earlier BO steps.
+The saved novel-pool count excludes molecular identities from evaluated
+history. The solver ranks eligible candidates with LogEI, with a raw-pool
+fallback when the novelty filter leaves no candidate. The oracle evaluates
+one molecule per BO step. Earlier SNIS draws belong to guidance and the
+saved candidate counts describe the final pool."""
+
+COWBOYS_EI_POLICY = "EI is the saved analytic latent-posterior diagnostic. COWBOYS ranks with Monte Carlo qLogEI."
+AFGG_EI_POLICY = "EI is the saved analytic latent-posterior diagnostic in objective units. AFGG uses LogEI for guidance and ranking."
+
 
 def format_stat(row, key):
     m, sd, n = row.get(key + "_mean"), row.get(key + "_sd"), row.get(key + "_n_seeds", 0)
@@ -802,6 +847,9 @@ def format_stat(row, key):
 
 
 def write_report(output, inventory, summary, task_summary, thresholds, diagnostics):
+    solver = diagnostics.get("solver_name", "cowboys")
+    method = MOLECULAR_SOLVERS[solver]
+    is_afgg = solver == "afgg_seqflow"
     overview = []
     for _, r in task_summary.iterrows():
         overview.append({"Task": r.task, **{label: format_stat(r, key) for label, key in [
@@ -813,13 +861,21 @@ def write_report(output, inventory, summary, task_summary, thresholds, diagnosti
     error_down = int((task_summary.last100_gp_rmse_mean < task_summary.first100_gp_rmse_mean).sum())
     success_down = int((task_summary.last100_success_mean < task_summary.first100_success_mean).sum())
     pi_over = int((task_summary.last100_pi_mean > task_summary.last100_success_mean).sum())
-    text = ["# COWBOYS experiment analysis", "",
+    coverage_note = (f"The snapshot contains {len(supported)} of {len(inventory)} planned task and seed pairs. "
+                     "The inventory and plot panels show where results are missing. "
+                     "The configuration table groups available results by GPU model." if is_afgg else
+                     "COWBOYS uses mixed sampling caps in this archived set. " + ", ".join(
+                         f"{cap:g} steps for {len(g)} runs ({int((~g.incomplete).sum())} complete)"
+                         for cap, g in supported.groupby("max_sampling_steps")) + ".")
+    sampling_note = ("Generator counts describe distinct molecules in the final guided pool. "
+                     "The solver uses LogEI to rank candidates and has a raw-pool fallback when no novel candidate is available."
+                     if is_afgg else "Generator counts describe distinct accepted pCN decodings. Selection ranks the full eligible pool.")
+    text = [f"# {method} experiment analysis", "",
             "Start with [the plain-language guide and score histograms](insights.md) for candidate-selection definitions and simpler metrics.", "",
             f"Analyzed {len(summary)} unambiguous supported runs across {summary.task.nunique()} tasks. "
-            f"{int((~supported.incomplete).sum())} completed the requested {diagnostics['planned_steps']}-step budget; "
+            f"{int((~supported.incomplete).sum())} completed the requested {diagnostics['planned_steps']}-step budget. "
             f"{int(supported.incomplete.sum())} are partial. {diagnostics['validation_error_count']} validation errors are recorded. "
-            "This is a descriptive progress collection across mixed sampling caps (10,000 versus 50,000), not a homogeneous algorithm comparison. "
-            + "; ".join(f"cap {cap:g}: {len(g)} runs, {int((~g.incomplete).sum())} complete" for cap, g in supported.groupby("max_sampling_steps")) + ".", "",
+            + coverage_note, "",
             f"**Main findings:** task mean novelty falls in {novelty_down}/{len(task_summary)} tasks and selected-point GP RMSE falls in "
             f"{error_down}/{len(task_summary)}, comparing first with last 100 observed steps. Strict record-improvement frequency falls in "
             f"{success_down}/{len(task_summary)} tasks. Late diagnostic PI exceeds observed success in {pi_over}/{len(task_summary)}. "
@@ -843,9 +899,8 @@ def write_report(output, inventory, summary, task_summary, thresholds, diagnosti
     text += ["", "## 2. Search geography", "",
              "[P03 logged novelty](figures/core/03_nearest_previous_tanimoto_distance.png) · [P04 generator variety](figures/core/04_generator_variety.png) · "
              "[P05 shortlist](figures/core/05_top10_candidate_pool_size.png) · [P06 top-10 diversity](figures/core/06_top10_high_quality_diversity.png) · "
-             "[P07 high-quality centers](figures/core/07_high_quality_circles.png). Generator counts describe distinct accepted MCMC decodings, excluding rejected moves. "
-             "New-to-sampling memory differs from unevaluated history. The saved top-10 ranking is diagnostic; selection uses the full eligible pool. "
-             "Its count does not measure whole-chain mixing or effective sample size."]
+             "[P07 high-quality centers](figures/core/07_high_quality_circles.png). " + sampling_note +
+             " The sampling history and the evaluated history track different sets of molecules."]
     for _, r in task_summary.iterrows():
         th = thresholds[r.task]
         text.append(f"- **{r.task}**: mean logged novelty first/last 100 {format_stat(r, 'first100_nn_distance')} / {format_stat(r, 'last100_nn_distance')}; "
@@ -877,7 +932,7 @@ def write_report(output, inventory, summary, task_summary, thresholds, diagnosti
              "## 4. Decision quality", "",
              "[P12 expected/realized gain](figures/core/12_expected_vs_realized_improvement.png) · "
              "[P13 observed-outcome PI](figures/core/13_predicted_vs_observed_improvement_probability.png). "
-             "Stored analytic latent-posterior EI is a diagnostic, distinct from the optimizer's Monte Carlo qLogEI. "
+             + (AFGG_EI_POLICY if is_afgg else COWBOYS_EI_POLICY) + " "
              "PI uses the predictive observation model and is not necessarily the solver's acquisition PI."]
     # Place the short GP interpretation before the decision-quality heading.
     bin_tasks = bs[bs.row_type == "task"].pivot(index="task", columns="bin", values="rmse_mean")
@@ -899,8 +954,9 @@ def write_report(output, inventory, summary, task_summary, thresholds, diagnosti
                     f"last-100 mean PI {format_stat(r, 'last100_pi')} versus observed success {format_stat(r, 'last100_success')}; "
                     f"Brier {format_stat(r, 'pi_brier')}. Retrospective epsilon={thresholds[r.task]['epsilon']:.5g}.")
     over_ei = task_summary[task_summary.last100_ei_mean > task_summary.last100_gain_mean].task.tolist()
-    text += ["", "Late mean analytic EI exceeds realized mean gain for " + ", ".join(over_ei) + ". "
-             "This is descriptive over-promise along selected paths; EI is neither a guaranteed individual gain nor the acquisition the optimizer used. "
+    if over_ei:
+        text += ["", "Late mean analytic EI exceeds realized mean gain for " + ", ".join(over_ei) + "."]
+    text += ["", "These averages describe selected candidates. "
              "Predictive interval coverage and improvement-event calibration answer different questions: broad intervals can cover observations "
              "while PI still overpredicts rare record-breaking events."]
     text += ["", "## 5. Joint interpretation", "",
@@ -925,7 +981,8 @@ def write_report(output, inventory, summary, task_summary, thresholds, diagnosti
     text += ["", markdown_table(pd.DataFrame(joint)), "",
              "The threshold-based high-quality centers can continue to grow after record improvement becomes rare. "
              "Their first-to-last block changes must be read directly rather than assuming that less novelty implies less high-quality discovery. "
-             "These are associations, not evidence of cause. Time, adaptive selection, task score plateaus and mixed sampling caps are confounded. "
+             "Timing, adaptive selection and task score plateaus can influence these associations. "
+             + ("COWBOYS sampling caps also vary across runs. " if not is_afgg else "") +
              "The GP-error distribution is selection-biased: improved predictability on nearby chosen structures does not establish globally improved accuracy. "
              "Novel high-quality discovery is assessed through newly accepted centers as well as record gains; a plateau alone does not prove chemical-space collapse. "
              "A fixed held-out diagnostic molecular panel spanning novelty ranges would be a useful **future experiment**; it is outside this read-only analysis.", "",
@@ -939,8 +996,10 @@ def write_report(output, inventory, summary, task_summary, thresholds, diagnosti
     io_path(output / "report.md").write_text("\n\n".join(part for part in text if part), encoding="utf-8")
 
 
-def analyze(input_root, output_root, tasks=None, seeds=None, planned_steps=300, include_optional=False):
+def analyze(input_root, output_root, tasks=None, seeds=None, planned_steps=300, include_optional=False, *, solver="cowboys"):
     source, output = Path(input_root).resolve(), Path(output_root).resolve()
+    method = MOLECULAR_SOLVERS[solver]
+    is_afgg = solver == "afgg_seqflow"
     if output == source or source in output.parents or output in source.parents:
         raise ValueError("Output and raw-results roots must be disjoint (neither may contain the other)")
     if not source.is_dir():
@@ -954,7 +1013,7 @@ def analyze(input_root, output_root, tasks=None, seeds=None, planned_steps=300, 
             continue
         try:
             s = read_json(path)
-            if (s.get("solver_name") == "cowboys" and (not tasks or s.get("function_name") in tasks)
+            if (s.get("solver_name") == solver and (not tasks or s.get("function_name") in tasks)
                     and (not seeds or s.get("seed") in seeds)):
                 paths.append(path)
         except (OSError, ValueError) as exc:
@@ -967,7 +1026,10 @@ def analyze(input_root, output_root, tasks=None, seeds=None, planned_steps=300, 
     for identity, attempts in sorted(identities.items()):
         for path in attempts:
             try:
-                run = load_run(path, planned_steps)
+                run = load_run(path, planned_steps, solver=solver)
+                if is_afgg:
+                    config = json.loads(run["inventory"]["configuration"])
+                    run["inventory"]["gpu"] = config.get("gpu")
                 for entry in run["sources"]:
                     source_hashes[entry["path"]] = entry["sha256"]
                 if len(attempts) > 1:
@@ -986,8 +1048,9 @@ def analyze(input_root, output_root, tasks=None, seeds=None, planned_steps=300, 
     task_order = sorted(set(tasks or [key[1] for key in identities]))
     seed_order = sorted(set(seeds or list(range(1, 6)) + [key[2] for key in identities]))
     for task, seed in product(task_order, seed_order):
-        if ("cowboys", task, seed) not in identities:
-            inventories.append({"task": task, "seed": seed, "status": "missing_run", "supported": False, "incomplete": True})
+        if (solver, task, seed) not in identities:
+            inventories.append({"task": task, "seed": seed, "solver_name": solver, "status": "missing_run",
+                                "supported": False, "incomplete": True})
     if len(task_order) > 5:
         raise ValueError("Select at most five tasks with repeated --task for the standardized 2x3 report")
     if not runs:
@@ -999,24 +1062,21 @@ def analyze(input_root, output_root, tasks=None, seeds=None, planned_steps=300, 
     thresholds = thresholds_for(runs)
     for run in runs:
         add_chemistry(run, thresholds[run["inventory"]["task"]])
-        # Initial accepted-center count follows the same chronology/threshold policy.
-        init_centers = []
-        for key, y, fp, _ in run["initial"]:
-            if key and np.isfinite(y) and y >= thresholds[run["inventory"]["task"]]["tau"] and all(distance(fp, old) >= .4 for old in init_centers):
-                init_centers.append(fp)
-        for row in run["rows"]:
-            row["initial_circles"] = len(init_centers)
     data = rolling_frame(pd.DataFrame([row for run in runs for row in run["rows"]]))
     inventory = pd.DataFrame(inventories).sort_values(["task", "seed", "status"])
     horizons = data.groupby(["task", "seed"]).iteration.max().groupby("task").min().to_dict()
     summaries = [summarize_run(pd.DataFrame(run["rows"]), run["inventory"], horizons[run["inventory"]["task"]]) for run in runs]
     summary = pd.DataFrame(summaries)
+    configuration_key = "max_sampling_steps"
+    if is_afgg:
+        configuration_key = "gpu"
+        summary["gpu"] = [run["inventory"].get("gpu") for run in runs]
     task_summary = aggregate_seeds(summary)
     bins = novelty_bins(data)
     io_path(output).mkdir(parents=True, exist_ok=True)
     for name, frame in [("run_inventory", inventory), ("per_iteration_metrics", data),
                         ("per_seed_summary", summary), ("per_task_summary", task_summary),
-                        ("configuration_summary", aggregate_seeds(summary, ("task", "max_sampling_steps")))]:
+                        ("configuration_summary", aggregate_seeds(summary, ("task", configuration_key)))]:
         write_csv(frame, output / (name + ".csv"))
     save_table(inventory, output, "00_run_inventory")
     categories = {
@@ -1033,11 +1093,12 @@ def analyze(input_root, output_root, tasks=None, seeds=None, planned_steps=300, 
         task_cols = ["task", "row_type", "n_seeds", "n_complete"] + [key for c in columns for key in [c + "_mean", c + "_sd", c + "_n_seeds"] if key in task_summary]
         save_table(pd.concat([summary[seed_cols], task_summary[task_cols]], ignore_index=True), output, name)
     save_table(bins, output, "05_gp_novelty_bins")
-    plots = make_plots(data, inventory, bins, summary, output, task_order, planned_steps, include_optional)
+    plots = make_plots(data, inventory, bins, summary, output, task_order, planned_steps, include_optional, solver=solver)
     from .cowboys_explainer import create_explainer
-    explainer = create_explainer(data, runs, output, task_order, TITLES)
+    explainer = create_explainer(data, runs, output, task_order, TITLES, solver=solver)
     changed = [p for p, before in source_hashes.items() if digest_file(Path(p)) != before]
     diagnostics = {"input_root": str(source), "output_root": str(output), "planned_steps": planned_steps,
+                   "solver_name": solver,
                    "task_order": task_order, "intended_seeds": seed_order, "thresholds": thresholds,
                    "fingerprint": FINGERPRINT, "logged_novelty_fingerprint": "radius 3 folded count, BO-only references; original logged values",
                    "rolling_window": WINDOW, "minimum_valid_per_window": MIN_VALID,
@@ -1047,9 +1108,21 @@ def analyze(input_root, output_root, tasks=None, seeds=None, planned_steps=300, 
                    "changed_sources": changed, "plots": plots, "explainer": explainer, "common_auc_horizons": horizons,
                    "sampling_cap_counts": inventory.max_sampling_steps.value_counts().to_dict(),
                    "versions": {"numpy": np.__version__, "pandas": pd.__version__}}
+    if is_afgg:
+        diagnostics["gpu_counts"] = inventory.gpu.value_counts().to_dict()
+        diagnostics["invalid_selected_records"] = int((~data.valid_smiles).sum())
     write_json(output / "diagnostics.json", diagnostics)
-    io_path(output / "README.md").write_text(METHODS + "\n\nInvocation: `python -m hdbo_benchmark.evaluation.cowboys_analysis "
-        f'--input-root "{source}" --output-root "{output}"' + (" --include-optional" if include_optional else "") + "`\n", encoding="utf-8")
+    methods = METHODS.format(method=method, solver=solver,
+                             configuration_policy=("The configuration summary groups AFGG runs by recorded GPU model."
+                                                   if is_afgg else "The configuration summary groups COWBOYS runs by sampling cap."),
+                             ei_policy=AFGG_EI_POLICY if is_afgg else COWBOYS_EI_POLICY,
+                             sampling_policy=AFGG_SAMPLING_POLICY if is_afgg else COWBOYS_SAMPLING_POLICY)
+    invocation = (f'python -m hdbo_benchmark.evaluation.cowboys_analysis --solver {solver} '
+                  f'--input-root "{source}" --output-root "{output}" --planned-steps {planned_steps}')
+    invocation += "".join(f" --task {task}" for task in tasks or [])
+    invocation += "".join(f" --seed {seed}" for seed in seeds or [])
+    invocation += " --include-optional" if include_optional else ""
+    io_path(output / "README.md").write_text(f"{methods}\n\n## Reproduce the report\n\n```text\n{invocation}\n```\n", encoding="utf-8")
     write_report(output, inventory, summary, task_summary, thresholds, diagnostics)
     if changed:
         raise RuntimeError("Raw source hashes changed during analysis; see diagnostics.json")
@@ -1060,12 +1133,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input-root", required=True, type=Path)
     parser.add_argument("--output-root", required=True, type=Path)
+    parser.add_argument("--solver", choices=MOLECULAR_SOLVERS, default="cowboys")
     parser.add_argument("--task", action="append", help="Exact task name; repeat to filter")
     parser.add_argument("--seed", action="append", type=int, help="Seed; repeat to filter")
     parser.add_argument("--planned-steps", type=int, default=300)
     parser.add_argument("--include-optional", action="store_true")
     args = parser.parse_args(argv)
-    result = analyze(args.input_root, args.output_root, args.task, args.seed, args.planned_steps, args.include_optional)
+    result = analyze(args.input_root, args.output_root, args.task, args.seed, args.planned_steps,
+                     args.include_optional, solver=args.solver)
     print(f"Wrote {args.output_root / 'report.md'}; validation errors={result['validation_error_count']}; "
           f"raw sources unchanged={result['source_files_unchanged']}")
 
