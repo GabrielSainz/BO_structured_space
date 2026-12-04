@@ -48,13 +48,12 @@ novelty/error associations establish global accuracy or causal effects.
 
 ## Compare with saved AFGG runs
 
-Run the same standalone report for AFGG with `--solver afgg_seqflow` and an
-AFGG input root. Pass all five `--task` values to retain the original panel
-layout when a snapshot is incomplete. Missing pairs appear in the inventory
-and tasks without saved runs have empty panels.
+The December 4 Hendrix job 8701 snapshot contains all five AFGG seeds for each
+of the five tasks, with 300 BO steps per run. Use it as the input to the
+standalone AFGG report.
 
 ```powershell
-conda run -n hdbo_benchmark python -m hdbo_benchmark.evaluation.cowboys_analysis --solver afgg_seqflow --input-root results/afgg_seqflow/hendrix-8701-snapshot-20261201-092608 --output-root reports/figures/analysis_afgg/hendrix-8701-snapshot-20261201-092608 --task albuterol_similarity --task drd2_docking --task osimetrinib_mpo --task ranolazine_mpo --task scaffold_hop
+conda run -n hdbo_benchmark python -m hdbo_benchmark.evaluation.cowboys_analysis --solver afgg_seqflow --input-root results/afgg_seqflow/hendrix-8701-snapshot-20261204-085823 --output-root reports/figures/analysis_afgg/hendrix-8701-snapshot-20261204-085823 --task albuterol_similarity --task drd2_docking --task osimetrinib_mpo --task ranolazine_mpo --task scaffold_hop
 ```
 
 Use the comparison entry point after extracting the raw AFGG checkpoint
@@ -63,7 +62,7 @@ methods, combined metric tables, and an inventory. Supply one attempt per
 solver, task and seed, and repeat `--task` for the tasks to compare.
 
 ```powershell
-conda run -n hdbo_benchmark python -m hdbo_benchmark.evaluation.method_comparison --cowboys-root results/cowboys/merged_20261121 --afgg-root results/afgg_seqflow/hendrix-8701-snapshot-20261201-092608 --output-root reports/figures/cowboys_vs_afgg/8701-preview --task albuterol_similarity --task drd2_docking
+conda run -n hdbo_benchmark python -m hdbo_benchmark.evaluation.method_comparison --cowboys-root results/cowboys/merged_20261121 --afgg-root results/afgg_seqflow/hendrix-8701-snapshot-20261204-085823 --output-root reports/figures/cowboys_vs_afgg/hendrix-8701-snapshot-20261204-085823 --task albuterol_similarity --task drd2_docking --task osimetrinib_mpo --task ranolazine_mpo --task scaffold_hop
 ```
 
 The main curves use the shared seed IDs that completed the planned budget in

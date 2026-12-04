@@ -130,7 +130,7 @@ def load_run(path, planned_steps, *, solver="cowboys"):
                      ("predictions_file", "_predictions.json")]}}
     if errors:
         return {"inventory": {**inventory, "supported": False}, "rows": [], "initial": [],
-                "warnings": warnings, "errors": errors, "sources": raw["sources"]}
+                "history_structures": structures, "warnings": warnings, "errors": errors, "sources": raw["sources"]}
     initial_obs = []
     if structures is not None and scores is not None:
         for s, y in zip(structures[:initial], scores[:initial]):
@@ -279,7 +279,7 @@ def load_run(path, planned_steps, *, solver="cowboys"):
                      missing_diagnostics=sum(not np.isfinite(r["available_unique_top_10_candidate_count"]) for r in rows),
                      prediction_records=len(preds), unmatched_prediction_attempts=len(unmatched),
                      validation_errors=len(errors))
-    return {"inventory": inventory, "rows": rows, "initial": initial_obs, "warnings": warnings,
+    return {"inventory": inventory, "rows": rows, "initial": initial_obs, "history_structures": structures, "warnings": warnings,
             "errors": errors, "sources": raw["sources"]}
 
 
