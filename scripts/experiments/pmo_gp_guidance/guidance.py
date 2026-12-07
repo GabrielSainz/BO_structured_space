@@ -283,8 +283,8 @@ def summarize_guidance(output):
                wins=sum(d > 0 for d in diffs), ties=sum(d == 0 for d in diffs), losses=sum(d < 0 for d in diffs),
                canonical_different_pairs=sum(p["canonical_different"] is True for p in pairs))
     for arm in ("native", "flat"):
-        sims = [p[f"{arm}_similarity_to_I"] for p in pairs
-                if p[f"{arm}_valid"] and p[f"{arm}_similarity_to_I"] is not None]
+        sims = [p[f"{arm}_s_I"] for p in pairs
+                if p[f"{arm}_valid"] and p[f"{arm}_s_I"] is not None]
         ess = [value for level in audit[arm]["ess_over_64_by_level_and_start"]
                for value in level if value is not None]
         row.update({f"{arm}_median_anchor_similarity": statistics.median(sims) if sims else None,

@@ -19,6 +19,7 @@ build/
 
 # Local development settings
 .env
+*.password.dpapi
 venv/
 env/
 
