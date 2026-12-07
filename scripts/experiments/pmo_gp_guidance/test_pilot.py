@@ -13,8 +13,9 @@ import torch
 from rdkit.Chem import rdMolDescriptors
 
 import run_pilot  # Adds the sibling regional pilot to the import path.
+from hdbo_benchmark.evaluation.metric_io import write_json
 from design import choose_panels, eligible_pool, molecule, offline_reference
-from guidance import matched_bridge
+from guidance import matched_bridge, summarize_guidance
 from offline import Labels, fit_gp, fit_plan, gp_predictions, metrics, nearest
 from report import aggregate_global, cliff_counts, figure, high_similarity_pairs, region_and_cliff_table, score_metrics
 import pilot_runtime as runtime
@@ -125,6 +126,29 @@ class DesignAndMetrics(unittest.TestCase):
             path = Path(folder) / "heldout_spearman.png"
             figure(aggregate_global([row for row in rows if row["population"] == "global"]), path)
             self.assertTrue(path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_guidance_summary_uses_saved_endpoint_similarity(self):
+        anchors = {"I": {"raw": "CCO"}, "C": None}
+        native = runtime.endpoint(selfies.encoder("CCO"), "CCO", anchors)
+        flat = runtime.endpoint(selfies.encoder("CCN"), "CCN", anchors)
+        pair = {f"{arm}_{key}": value for arm, endpoint in (("native", native), ("flat", flat))
+                for key, value in endpoint.items()}
+        pair.update(valid_pair=True, canonical_different=True, comparable_pair=True,
+                    native_logei_status="finite", flat_logei_status="finite", native_minus_flat_logei=.3)
+        audit = dict(task="drd2_docking", seed=1, status="complete", checkpoint_evaluation=40,
+                     oracle_calls=0, anchor_weight=.98, matched_start_clones=True,
+                     matched_rng_states_and_innovations=True, pairs=[pair],
+                     native={"ess_over_64_by_level_and_start": [[.5]]},
+                     flat={"ess_over_64_by_level_and_start": [[1.]]})
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder)
+            write_json(output / "status.json", {"status": "complete"})
+            write_json(output / "paired.json", audit)
+            result = summarize_guidance(output)
+        self.assertEqual(result["native_median_anchor_similarity"], 1.)
+        self.assertEqual(result["flat_median_anchor_similarity"], flat["s_I"])
+        self.assertLess(flat["s_I"], 1.)
+        self.assertEqual(result["flat_mean_ess_over_64"], 1.)
 
 
 @unittest.skipUnless(os.environ.get("AFGG_ROOT"), "Set AFGG_ROOT for native-reference checks")

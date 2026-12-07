@@ -177,7 +177,7 @@ pmo_setup || printf 'Setup stopped. Correct the path or error above, then run pm
 smoke_job=$(pmo_submit "${cpu[@]}" --time=00:30:00 --output="$PMO_RUN/logs/smoke-%j.log" "$launcher" smoke)
 printf 'smoke\t%s\n' "$smoke_job" >> "$PMO_RUN/jobs.tsv"
 squeue -j "$smoke_job"
-sacct -j "$smoke_job" --format=JobID,State,ExitCode,Elapsed,MaxRSS,NodeList
+sacct -X -S "$(date -r "$PMO_RELEASE" +%F)" -u "$USER" -j "$smoke_job" --format=JobIDRaw,JobName,State,ExitCode,Submit,Elapsed
 ```
 
 After the smoke reaches `COMPLETED` with exit code `0:0`, check the completion
@@ -202,39 +202,86 @@ under `results-replay/drd2_docking/seed-1/`. It must have a captured
 under `runs/`. Supply the archived manifest in place so its relative paths
 resolve. The snapshot contains trusted pickle-backed RNG state from that run.
 Use the same reference sources and NFBO weights recorded in the manifest.
+The guidance job defaults to `hdbo_benchmark_afgg`, which has a CUDA build
+of PyTorch in the existing Hendrix setup. If you use another CUDA-enabled
+environment, set `PMO_GUIDANCE_CONDA_ENV` before pasting the block. The
+block checks the PyTorch build on the gateway before submitting.
+
+The block uses the previous pilot's NFBO path if available and selects the
+DRD2 manifest automatically when there is exactly one match. If it lists
+multiple matches, export `PMO_SNAPSHOT_MANIFEST` with the full path you want
+and run `pmo_submit_guidance` again. You can also set `NFBO_ROOT` to an
+absolute checkout path before running the block.
+If an earlier paste put commands into a path variable or set
+`PMO_SNAPSHOT_MANIFEST` to just `manifest.json`, clear the stale values with
+`unset NFBO_ROOT PMO_SNAPSHOT_MANIFEST AFGG_SEQFLOW_CKPT` before using
+autodiscovery.
 
 ```bash
-if [[ -z ${NFBO_ROOT:-} ]]; then read -r -p 'Existing NFBO checkout (absolute): ' NFBO_ROOT; fi
-if [[ -z ${PMO_SNAPSHOT_MANIFEST:-} ]]; then
-    find "$HOME/afgg-region-runs" -path '*/results-replay/drd2_docking/seed-1/manifest.json' -print 2>/dev/null || true
-    read -r -p 'DRD2 seed-1 regional replay manifest.json (absolute): ' PMO_SNAPSHOT_MANIFEST
-fi
-export NFBO_ROOT PMO_SNAPSHOT_MANIFEST
-export AFGG_SEQFLOW_CKPT="${AFGG_SEQFLOW_CKPT:-$NFBO_ROOT/model_weight/seqflow_1.27M_3.pt}"
-export PMO_CHECKPOINT_SELECTOR="${PMO_CHECKPOINT_SELECTOR:-replay:20261205}"
-test -r "$PMO_SNAPSHOT_MANIFEST"
-test -r "$AFGG_ROOT/afgg/seqflow_rollout.py"
-test -r "$NFBO_ROOT/generative_model/model/seqflow/lstm_flow.py"
-test -r "$AFGG_SEQFLOW_CKPT"
-sha256sum "$AFGG_SEQFLOW_CKPT"
-
-guide_job=$(pmo_submit "${gpu[@]}" --time=01:00:00 --output="$PMO_RUN/logs/guidance-%j.log" "$launcher" guidance)
-printf 'guidance\t%s\n' "$guide_job" >> "$PMO_RUN/jobs.tsv"
-squeue -j "$offline_job,$guide_job"
-sacct -j "$offline_job,$guide_job" --format=JobID,State,ExitCode,Elapsed,MaxRSS,NodeList
+pmo_submit_guidance() {
+    local name path
+    local guidance_env="${PMO_GUIDANCE_CONDA_ENV:-hdbo_benchmark_afgg}"
+    local -a candidates
+    export NFBO_ROOT="${NFBO_ROOT:-$HOME/afgg-smoke/NFBO}"
+    if [[ -z ${PMO_SNAPSHOT_MANIFEST:-} ]]; then
+        mapfile -t candidates < <(
+            find "$HOME/afgg-region-runs" -path '*/results-replay/drd2_docking/seed-1/manifest.json' -print 2>/dev/null
+        )
+        if (( ${#candidates[@]} != 1 )); then
+            for path in "${candidates[@]}"; do printf 'Found DRD2 manifest: %s\n' "$path"; done
+            printf 'Set PMO_SNAPSHOT_MANIFEST to the absolute path of the matching DRD2 seed-1 manifest.\n' >&2
+            return 1
+        fi
+        PMO_SNAPSHOT_MANIFEST=${candidates[0]}
+    fi
+    export PMO_SNAPSHOT_MANIFEST
+    export AFGG_SEQFLOW_CKPT="${AFGG_SEQFLOW_CKPT:-$NFBO_ROOT/model_weight/seqflow_1.27M_3.pt}"
+    export PMO_CHECKPOINT_SELECTOR="${PMO_CHECKPOINT_SELECTOR:-replay:20261205}"
+    for name in NFBO_ROOT PMO_SNAPSHOT_MANIFEST AFGG_SEQFLOW_CKPT; do
+        path=${!name}
+        if [[ "$path" != /* || "$path" == *$'\r'* || "$path" == *$'\n'* ]]; then
+            printf '%s must contain a single absolute path. Clear or correct it before retrying.\n' "$name" >&2
+            return 1
+        fi
+    done
+    for path in "$PMO_SNAPSHOT_MANIFEST" "$AFGG_ROOT/afgg/seqflow_rollout.py" \
+                "$NFBO_ROOT/generative_model/model/seqflow/lstm_flow.py" "$AFGG_SEQFLOW_CKPT"; do
+        if [[ "$path" != /* || "$path" == *$'\r'* || "$path" == *$'\n'* || ! -r "$path" ]]; then
+            printf 'Expected a readable absolute file path, got %q\n' "$path" >&2
+            return 1
+        fi
+    done
+    sha256sum "$AFGG_SEQFLOW_CKPT" || return 1
+    "$PMO_CONDA_EXE" run --no-capture-output -n "$guidance_env" python -c '
+import torch
+if torch.version.cuda is None:
+    raise SystemExit("Select a CUDA-enabled environment via PMO_GUIDANCE_CONDA_ENV.")
+print(f"PyTorch {torch.__version__}, CUDA build {torch.version.cuda}")
+' || return 1
+    guide_job=$(HDBO_CONDA_ENV="$guidance_env" pmo_submit "${gpu[@]}" --time=01:00:00 --output="$PMO_RUN/logs/guidance-%j.log" "$launcher" guidance) || return 1
+    printf 'guidance\t%s\n' "$guide_job" >> "$PMO_RUN/jobs.tsv"
+    squeue -j "$guide_job"
+}
+pmo_submit_guidance || printf 'Check the error above and jobs.tsv before retrying.\n' >&2
 ```
 
-If a job fails, read its log before resubmitting to the same `PMO_RUN`. For
-guidance, the status file gives the missing or mismatched checkpoint input.
+If a job fails, read its job-specific log before resubmitting to the same
+`PMO_RUN`. The guidance status file may still describe a previous attempt
+until the new job starts the Python runner.
 Existing scores and completed offline fits are reusable on retry. The optional
 scaffold-hop run uses the matching seed-1 manifest and `guidance scaffold_hop`
-as the launcher arguments. The analysis can also be regenerated via a CPU
-`summarize` job after the outputs exist.
+as the launcher arguments. If the run saved `guidance/drd2_docking/paired.json`
+and failed while writing the summary, rebuild the reports with a CPU job:
+
+```bash
+summary_job=$(HDBO_CONDA_ENV=hdbo_benchmark pmo_submit "${cpu[@]}" --time=00:10:00 --output="$PMO_RUN/logs/summary-%j.log" "$launcher" summarize) &&
+printf 'summary\t%s\n' "$summary_job" >> "$PMO_RUN/jobs.tsv"
+```
 
 ## 5. Inspect and retrieve results
 
 ```bash
-sacct -j "$smoke_job,$offline_job,$guide_job" --format=JobID,State,ExitCode,Elapsed,MaxRSS,NodeList
+sacct -X -S "$(date -r "$PMO_RELEASE" +%F)" -u "$USER" -j "$smoke_job,$offline_job,$guide_job" --format=JobIDRaw,JobName,State,ExitCode,Submit,Elapsed
 tail -n 60 "$PMO_RUN/logs/offline-$offline_job.log"
 tail -n 60 "$PMO_RUN/logs/guidance-$guide_job.log"
 cat "$PMO_RUN/main/completed.json" "$PMO_RUN/guidance/drd2_docking/status.json"
