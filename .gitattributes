@@ -1,3 +1,4 @@
 # Keep these launchers compatible with Bash and Slurm after Windows checkouts.
 /scripts/experiments/run.sh text eol=lf
 /scripts/slurm/hendrix_cpu.sh text eol=lf
+/scripts/experiments/pmo_gp_guidance/*.sh text eol=lf
