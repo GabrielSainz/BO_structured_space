@@ -40,6 +40,18 @@ The local Hendrix runbook specifies `miniconda/24.5.0`. The DIKU guide documents
 the `gpu` partition, generic and typed GPU requests, and array concurrency.
 [DIKU Slurm guide](https://diku-dk.github.io/wiki/slurm-cluster)
 
+Run the discovery command first. Then set `ANCHOR_INPUT` to one of the returned
+paths or to your manifest map. Paste the setup block after the shell prompt
+returns.
+
+```bash
+find "$HOME/afgg-region-runs" -type d -name results-replay -print
+```
+
+```bash
+export ANCHOR_INPUT='/absolute/path/to/results-replay'
+```
+
 ```bash
 export ANCHOR_REPO="${ANCHOR_REPO:-$HOME/ROTLSC}"
 export ANCHOR_CODE="$ANCHOR_RELEASE/afgg_anchor_source"
@@ -56,10 +68,6 @@ export AFGG_SEQFLOW_CKPT="${AFGG_SEQFLOW_CKPT:-$NFBO_ROOT/model_weight/seqflow_1
 export ANCHOR_REGION_CODE="${ANCHOR_REGION_CODE:-$ANCHOR_REPO/scripts/experiments/afgg_region_pilot}"
 export PYTHONPATH="$ANCHOR_REPO/src:$ANCHOR_REGION_CODE:$AFGG_ROOT:$NFBO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 export WANDB_MODE=disabled PYTHONDONTWRITEBYTECODE=1
-if [[ -z ${ANCHOR_INPUT:-} ]]; then
-    find "$HOME/afgg-region-runs" -type d -name results-replay -print
-    read -r -p 'Absolute path to regional results-replay root or manifest map: ' ANCHOR_INPUT
-fi
 export ANCHOR_INPUT ANCHOR_SELECTOR="${ANCHOR_SELECTOR:-replay:20261205}"
 mkdir -p "$ANCHOR_OUTPUT/logs"
 test -r "$AFGG_SEQFLOW_CKPT" && test -r "$AFGG_ROOT/afgg/seqflow_rollout.py" &&
@@ -87,6 +95,19 @@ bank tensors and cached labels. The ranking CSVs alone lack this state.
     "scaffold_hop/1": "other-release/results-replay/scaffold_hop/seed-1/manifest.json"
   }
 }
+```
+
+If inventory ran with a malformed archive path and wrote `release.json`, set
+`ANCHOR_INPUT` correctly and use a fresh results directory in the same code
+release. Keep the new output path for the smoke, array, summary and retrieval.
+
+```bash
+test -e "$ANCHOR_INPUT" &&
+ANCHOR_OUTPUT=$(mktemp -d "$ANCHOR_RELEASE/results-retry.XXXXXXXX") &&
+export ANCHOR_OUTPUT &&
+mkdir -p "$ANCHOR_OUTPUT/logs" &&
+printf 'Results directory: %s\n' "$ANCHOR_OUTPUT" &&
+bash "$ANCHOR_CODE/hendrix.sh" inventory
 ```
 
 ## 3. Verify, then submit and monitor
@@ -187,12 +208,14 @@ appears once any pair completes at least one assay in both arms.
 
 ## 5. Retrieve results from local Git Bash
 
-Type `exit` to leave the gateway and return to the original terminal.
+Type `exit` to leave the gateway and return to the original terminal. If you
+created a retry directory for inventory, set `ANCHOR_REMOTE_RESULTS` in local
+Git Bash to the full results path printed on the gateway.
 
 ```bash
 local_results="$PWD/afgg_anchor_downloads/$(basename "$ANCHOR_RELEASE")"
 mkdir -p "$local_results"
-scp -r "$ANCHOR_LOGIN:$ANCHOR_RELEASE/results/." "$local_results/"
+scp -r "$ANCHOR_LOGIN:${ANCHOR_REMOTE_RESULTS:-$ANCHOR_RELEASE/results}/." "$local_results/"
 ```
 
 ## Verification in this checkout
@@ -207,8 +230,8 @@ decoded to a different canonical molecule, as in the regional locality audit.
 The recorded slot and saved tensor define its proposal source.
 
 Ten focused tests passed, including a reference Tanimoto GP reranking check, as
-did three repository structure tests. Git Bash validated the wrapper and all
-nine Bash blocks and exercised argument forwarding for the three stages.
+did three repository structure tests. Git Bash validated the wrapper and runbook
+Bash blocks and exercised argument forwarding for the three stages.
 
 The archive's oracle provenance records scikit-learn
 1.2.2. The local runtime has 1.7.2, so the provenance guard rejects this
