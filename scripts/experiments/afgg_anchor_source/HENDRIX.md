@@ -130,12 +130,13 @@ resumes the existing shard. The following bounded GPU smoke locks the full bank
 and stops at depth two in each arm. Its four assay positions and all generator
 attempts stay charged to index 0. Exit `2:0` with `status=paused` and completed
 depth 2 is the expected stop. Inspect the Slurm log and shard `progress.json`
-before submitting the full array. Use the same backend and worker count when
-resuming. The archived runs used A100 GPUs. If needed, set `ANCHOR_GPU_GRES`
-to the site's typed GPU resource before both submissions.
+before submitting the full array. A resumed shard requires the GPU model and
+worker count recorded in its progress. Use the same typed GPU request for the
+smoke and array. The example uses the L40S resource verified on Hendrix. Set
+`ANCHOR_GPU_GRES` before the smoke to select another installed GPU type.
 
 ```bash
-export ANCHOR_GPU_GRES="${ANCHOR_GPU_GRES:-gpu:1}"
+export ANCHOR_GPU_GRES="${ANCHOR_GPU_GRES:-gpu:l40s:1}"
 smoke_job=$(sbatch --parsable --export=ALL,ANCHOR_STOP_AFTER_DEPTH=2 --partition=gpu \
     --gres="$ANCHOR_GPU_GRES" --ntasks=1 --cpus-per-task=4 --mem=16G --time=04:00:00 \
     --array=0 --output="$ANCHOR_OUTPUT/logs/smoke-%A_%a.log" "$ANCHOR_CODE/hendrix.sh" case)
@@ -175,7 +176,11 @@ tail -n 60 "$ANCHOR_OUTPUT/logs/case-${array_job}_0.log"
 
 After the failed job stops, choose its index. Keep the same input, code,
 configuration and output directory. The case checks the locked bank and detects
-completed paths. A persisted score receipt finalizes its pending selection on
+completed paths. If a resumed smoke shard reports different runtime settings,
+look up the smoke node with `sacct -j "$smoke_job" --format=JobID,NodeList`
+and the node's GPU resource with `scontrol show node <node>`. Set
+`ANCHOR_RETRY_NODE` to that node and `ANCHOR_GPU_GRES` to its matching GPU
+resource before retrying. A persisted score receipt finalizes its pending selection on
 resume. A failed oracle call or a reservation without a receipt stays charged
 and blocks that identity. Inspect its entry in `accounting.json` and the private
 ledger. An unresolved score leaves the paired result incomplete. Ambiguous
@@ -185,9 +190,11 @@ the next planned draw and stops a shard that cannot reach 80 entries at the cap.
 ```bash
 retry_index=6
 unset ANCHOR_STOP_AFTER_DEPTH
+retry_node_args=()
+if [[ -n ${ANCHOR_RETRY_NODE:-} ]]; then retry_node_args=(--nodelist="$ANCHOR_RETRY_NODE"); fi
 retry_job=$(sbatch --parsable --export=ALL --partition=gpu --gres="$ANCHOR_GPU_GRES" \
     --ntasks=1 --cpus-per-task=4 --mem=16G --time=04:00:00 --array="$retry_index" \
-    --output="$ANCHOR_OUTPUT/logs/retry-%A_%a.log" "$ANCHOR_CODE/hendrix.sh" case)
+    "${retry_node_args[@]}" --output="$ANCHOR_OUTPUT/logs/retry-%A_%a.log" "$ANCHOR_CODE/hendrix.sh" case)
 retry_job=${retry_job%%;*}
 retry_summary=$(sbatch --parsable --export=ALL --partition=gpu --ntasks=1 --cpus-per-task=1 \
     --mem=4G --time=00:20:00 --dependency="afterany:$retry_job" \
@@ -245,6 +252,9 @@ with the reference paths configured, after inventory. Use the same
     --output-root "$ANCHOR_OUTPUT" --selector "$ANCHOR_SELECTOR" --case-index 0 --verify-only --device cpu
 ```
 
-The current agent shell could not resolve the Hendrix alias or gateway
-hostname. Live module and scheduler checks, the CUDA smoke and the array remain
-pending. This verification used zero PMO calls and submitted zero Slurm jobs.
+Local verification used zero PMO calls. The Hendrix fixture and inventory
+also passed, and the CUDA smoke paused at depth two in both branches. A generic
+GPU request assigned a different model on resume and triggered the runtime
+guard. The single-index retry used the smoke node and its L40S resource.
+It reached depth 50 in both arms, and the replacement summary reported all
+eight planned pairs complete.
